@@ -124,7 +124,8 @@ static uint8_t cartRAM[32768];
 #define CART_SAVE_MAGIC            0x56534247UL  // 'GBSV' little-endian
 #define CART_SAVE_VERSION          1
 #define CART_SAVE_DEBOUNCE_MS      1500
-#define CART_SAVE_MAX_INTERVAL_MS  30000
+#define CART_SAVE_CHUNK_BYTES      2048
+#define CART_SAVE_RETRY_MS         5000
 
 struct CartSaveHeader {
   uint32_t magic;
@@ -138,6 +139,23 @@ static uint8_t romSignature[ROM_SIGNATURE_LENGTH];
 static bool cartDirty = false;
 static uint32_t cartLastWriteMs = 0;
 static uint32_t cartLastFlushMs = 0;
+static uint32_t cartWriteSeq = 0;
+
+enum CartSaveState : uint8_t {
+  CART_SAVE_IDLE = 0,
+  CART_SAVE_WRITING,
+  CART_SAVE_COMMIT,
+  CART_SAVE_BACKOFF
+};
+
+static CartSaveState cartSaveState = CART_SAVE_IDLE;
+static File cartSaveFile;
+static char cartSavePathBuf[32];
+static uint32_t cartSaveSeq = 0;
+static uint32_t cartSaveOffset = 0;
+static uint32_t cartSaveTotal = 0;
+static uint32_t cartSaveStartMs = 0;
+static uint32_t cartRetryAfterMs = 0;
 
 // ================= PEANUT-GB =================
 
@@ -916,7 +934,11 @@ static void cartSavePath(char *buffer, size_t bufferSize) {
            (unsigned long)hash);
 }
 
+static bool cartSaveLoaded = false;
+
 static void loadCartRAM() {
+  cartSaveLoaded = false;
+
   const uint32_t saveSize = cartSaveSize();
 
   if (saveSize == 0) {
@@ -952,12 +974,137 @@ static void loadCartRAM() {
   const size_t dataRead = file.read(cartRAM, saveSize);
   file.close();
 
+  cartSaveLoaded = dataRead == saveSize;
+
   Serial.printf("[SAVE] loaded %u of %u bytes\n",
                 (unsigned)dataRead,
                 (unsigned)saveSize);
 }
 
-static bool flushCartRAM() {
+// SPIFFS does not reclaim deleted pages until free space runs low. Removing
+// the old /game.gb can leave hundreds of KB of dead pages, making every save
+// write trigger a long garbage-collection pause. Compact once when the
+// allocated space is much larger than the files that actually exist, keeping
+// the current ROM's save in RAM and restoring it afterwards.
+static void compactSpiffsIfNeeded() {
+  size_t fileBytes = 0;
+  int otherSaves = 0;
+
+  char currentPath[32];
+  cartSavePath(currentPath, sizeof(currentPath));
+  const char *currentName =
+    currentPath[0] == '/' ? currentPath + 1 : currentPath;
+
+  {
+    File dir = SPIFFS.open("/");
+    File entry = dir.openNextFile();
+
+    while (entry) {
+      const char *name = entry.name();
+      const char *base = name[0] == '/' ? name + 1 : name;
+      const size_t len = strlen(base);
+
+      // Do not wipe saves that belong to other ROMs.
+      if (len > 4 &&
+          strcasecmp(base + len - 4, ".sav") == 0 &&
+          strcmp(base, currentName) != 0 &&
+          strcmp(base, "save.sav") != 0) {
+        otherSaves++;
+      }
+
+      fileBytes += entry.size();
+      entry = dir.openNextFile();
+    }
+
+    dir.close();
+  }
+
+  const size_t used = SPIFFS.usedBytes();
+
+  if (used <= fileBytes + (128UL * 1024UL)) {
+    return;
+  }
+
+  if (otherSaves > 0) {
+    Serial.printf("[SPIFFS] compaction skipped: %d other save(s)\n",
+                  otherSaves);
+    return;
+  }
+
+  Serial.printf("[SPIFFS] compacting: used %lu, files %lu\n",
+                (unsigned long)used,
+                (unsigned long)fileBytes);
+
+  SPIFFS.end();
+
+  if (!SPIFFS.format()) {
+    Serial.println("[SPIFFS] format FAILED");
+    SPIFFS.begin(false);
+    return;
+  }
+
+  if (!SPIFFS.begin(false)) {
+    Serial.println("[SPIFFS] remount FAILED");
+    return;
+  }
+
+  Serial.printf("[SPIFFS] compacted: used %lu / %lu\n",
+                (unsigned long)SPIFFS.usedBytes(),
+                (unsigned long)SPIFFS.totalBytes());
+
+  if (!cartSaveLoaded) {
+    return;
+  }
+
+  const uint32_t saveSize = cartSaveSize();
+
+  if (saveSize == 0) {
+    return;
+  }
+
+  CartSaveHeader header;
+  memset(&header, 0, sizeof(header));
+  header.magic = CART_SAVE_MAGIC;
+  header.version = CART_SAVE_VERSION;
+  memcpy(header.romSignature, romSignature, ROM_SIGNATURE_LENGTH);
+  header.dataSize = saveSize;
+
+  char savePath[32];
+  cartSavePath(savePath, sizeof(savePath));
+
+  File file = SPIFFS.open(savePath, "w");
+
+  if (!file) {
+    Serial.println("[SPIFFS] save restore FAILED (open)");
+    return;
+  }
+
+  const size_t headerWritten =
+    file.write((const uint8_t *)&header, sizeof(header));
+  const size_t dataWritten = file.write(cartRAM, saveSize);
+  file.close();
+
+  Serial.printf("[SPIFFS] save restored: %u + %u bytes\n",
+                (unsigned)headerWritten,
+                (unsigned)dataWritten);
+}
+
+static void abortCartSave(const char *reason) {
+  if (cartSaveFile) {
+    cartSaveFile.close();
+  }
+
+  SPIFFS.remove(CART_SAVE_TEMP_PATH);
+
+  cartSaveState = CART_SAVE_BACKOFF;
+  cartRetryAfterMs = millis() + CART_SAVE_RETRY_MS;
+
+  Serial.printf("[SAVE] %s failed; retry in %u s\n",
+                reason,
+                (unsigned)(CART_SAVE_RETRY_MS / 1000));
+}
+
+static bool beginCartSave() {
   const uint32_t saveSize = cartSaveSize();
 
   if (saveSize == 0) {
@@ -972,60 +1119,98 @@ static bool flushCartRAM() {
   memcpy(header.romSignature, romSignature, ROM_SIGNATURE_LENGTH);
   header.dataSize = saveSize;
 
-  char savePath[32];
-  cartSavePath(savePath, sizeof(savePath));
+  cartSavePath(cartSavePathBuf, sizeof(cartSavePathBuf));
 
-  const uint32_t startMs = millis();
+  cartSaveFile = SPIFFS.open(CART_SAVE_TEMP_PATH, "w");
 
-  File file = SPIFFS.open(CART_SAVE_TEMP_PATH, "w");
-
-  if (!file) {
-    Serial.println("[SAVE] temp file open FAILED!");
+  if (!cartSaveFile) {
+    abortCartSave("open");
     return false;
   }
 
-  const size_t headerWritten =
-    file.write((const uint8_t *)&header, sizeof(header));
-  const size_t dataWritten = file.write(cartRAM, saveSize);
-  file.close();
-
-  if (headerWritten != sizeof(header) || dataWritten != saveSize) {
-    Serial.println("[SAVE] write FAILED!");
-    SPIFFS.remove(CART_SAVE_TEMP_PATH);
+  if (cartSaveFile.write((const uint8_t *)&header,
+                         sizeof(header)) != sizeof(header)) {
+    abortCartSave("header write");
     return false;
   }
 
-  SPIFFS.remove(savePath);
-
-  if (!SPIFFS.rename(CART_SAVE_TEMP_PATH, savePath)) {
-    Serial.println("[SAVE] rename FAILED!");
-    return false;
-  }
-
-  cartDirty = false;
-  cartLastFlushMs = millis();
-
-  Serial.printf("[SAVE] wrote %u bytes to %s in %lu ms\n",
-                (unsigned)saveSize,
-                savePath,
-                (unsigned long)(cartLastFlushMs - startMs));
+  cartSaveOffset = 0;
+  cartSaveTotal = saveSize;
+  cartSaveSeq = cartWriteSeq;
+  cartSaveStartMs = millis();
+  cartSaveState = CART_SAVE_WRITING;
 
   return true;
 }
 
+// Write the save in small chunks across frames so a 32 KB save does not
+// freeze the game. The previous save stays intact until the final commit.
 static void serviceSave() {
-  if (!cartDirty) {
-    return;
-  }
+  switch (cartSaveState) {
+    case CART_SAVE_IDLE:
+      if (!cartDirty) {
+        return;
+      }
 
-  const uint32_t now = millis();
-  const bool settled =
-    (now - cartLastWriteMs) >= CART_SAVE_DEBOUNCE_MS;
-  const bool overdue =
-    (now - cartLastFlushMs) >= CART_SAVE_MAX_INTERVAL_MS;
+      if ((uint32_t)(millis() - cartLastWriteMs) < CART_SAVE_DEBOUNCE_MS) {
+        return;
+      }
 
-  if (settled || overdue) {
-    flushCartRAM();
+      if ((int32_t)(millis() - cartRetryAfterMs) < 0) {
+        return;
+      }
+
+      beginCartSave();
+      return;
+
+    case CART_SAVE_WRITING: {
+      const uint32_t remaining = cartSaveTotal - cartSaveOffset;
+      const size_t chunk = remaining > CART_SAVE_CHUNK_BYTES
+        ? CART_SAVE_CHUNK_BYTES
+        : (size_t)remaining;
+
+      if (cartSaveFile.write(cartRAM + cartSaveOffset, chunk) != chunk) {
+        abortCartSave("data write");
+        return;
+      }
+
+      cartSaveOffset += chunk;
+
+      if (cartSaveOffset >= cartSaveTotal) {
+        cartSaveFile.close();
+        cartSaveState = CART_SAVE_COMMIT;
+      }
+
+      return;
+    }
+
+    case CART_SAVE_COMMIT:
+      SPIFFS.remove(cartSavePathBuf);
+
+      if (!SPIFFS.rename(CART_SAVE_TEMP_PATH, cartSavePathBuf)) {
+        abortCartSave("rename");
+        return;
+      }
+
+      cartSaveState = CART_SAVE_IDLE;
+      cartLastFlushMs = millis();
+
+      // Only clear dirty if the game has not written more SRAM meanwhile.
+      if (cartWriteSeq == cartSaveSeq) {
+        cartDirty = false;
+      }
+
+      Serial.printf("[SAVE] wrote %u bytes to %s in %lu ms\n",
+                    (unsigned)cartSaveTotal,
+                    cartSavePathBuf,
+                    (unsigned long)(cartLastFlushMs - cartSaveStartMs));
+      return;
+
+    case CART_SAVE_BACKOFF:
+      if ((int32_t)(millis() - cartRetryAfterMs) >= 0) {
+        cartSaveState = CART_SAVE_IDLE;
+      }
+      return;
   }
 }
 
@@ -1055,6 +1240,7 @@ void cartRAMWrite(struct gb_s *gb,
 
   cartRAM[address] = value;
   cartDirty = true;
+  cartWriteSeq++;
   cartLastWriteMs = millis();
 }
 
@@ -1143,10 +1329,16 @@ void reportStats() {
     (unsigned long)stats.romReads
   );
 
+  const char *saveStateName =
+    cartSaveState == CART_SAVE_WRITING ? "writing" :
+    cartSaveState == CART_SAVE_COMMIT  ? "commit"  :
+    cartSaveState == CART_SAVE_BACKOFF ? "retry"   : "idle";
+
   Serial.printf(
-    "  SAVE: %u bytes | dirty %s | last flush %lus ago\n",
+    "  SAVE: %u bytes | dirty %s | %s | last flush %lus ago\n",
     (unsigned)cartSaveSize(),
     cartDirty ? "yes" : "no",
+    saveStateName,
     (unsigned long)((millis() - cartLastFlushMs) / 1000UL)
   );
 
@@ -1197,11 +1389,26 @@ void setup() {
   }
 
   Serial.println("SPIFFS mounted.");
+  Serial.printf("SPIFFS: %lu used / %lu total bytes\n",
+                (unsigned long)SPIFFS.usedBytes(),
+                (unsigned long)SPIFFS.totalBytes());
 
   if (!initRomStorage()) {
     Serial.println("ROM storage initialization FAILED!");
     return;
   }
+
+  // The ROM is now memory-mapped from the raw 'game' partition. Reclaim the
+  // ~1 MB SPIFFS copy so save writes are fast and do not trigger SPIFFS GC.
+  if (SPIFFS.remove("/game.gb")) {
+    Serial.println("[SAVE] removed /game.gb from SPIFFS to free space");
+  }
+
+  if (SPIFFS.remove("/save.sav")) {
+    Serial.println("[SAVE] removed legacy /save.sav");
+  }
+
+  SPIFFS.remove(CART_SAVE_TEMP_PATH);
 
   // Initialize Peanut-GB
   Serial.println("Initializing Peanut-GB...");
@@ -1227,6 +1434,7 @@ void setup() {
   Serial.printf("ROM title: %s\n", romTitle);
 
   loadCartRAM();
+  compactSpiffsIfNeeded();
   cartLastFlushMs = millis();
 
   gb_init_lcd(&gb, drawGameBoyLine);
