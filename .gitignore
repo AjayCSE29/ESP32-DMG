@@ -1,0 +1,29 @@
+# Build output
+build/
+ESP32_DMG/build/
+*.bin
+*.elf
+*.map
+
+# ROMs and saves (never commit these)
+*.gb
+*.gbc
+*.gba
+*.sav
+*.tmp
+*.state
+*.ss0
+*.ss1
+game_rom.h
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+
+# Local backups
+*.orig
+*.before-wifi
