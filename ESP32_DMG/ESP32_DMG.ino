@@ -7,12 +7,15 @@
 #include <esp_partition.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <Preferences.h>
 #include <SHA1Builder.h>
 #include <base64.h>
 #include <string.h>
 #include <strings.h>
 
 #include "controller_page.h"
+
+#define ESP32_DMG_VERSION "1.0.0"
 
 // ================= PERFORMANCE SETTINGS =================
 
@@ -109,18 +112,37 @@ static uint32_t frameCount = 0;
 static bool emulatorReady = false;
 
 // ================= CARTRIDGE RAM =================
+//
+// Peanut-GB can report cartridge RAM sizes of 0, 2 KiB, 8 KiB, 32 KiB, 64 KiB
+// and 128 KiB. The ESP32 has no PSRAM on the supported WROOM-32 boards, so only
+// 32 KiB can be held safely alongside Wi-Fi. Larger cartridge RAMs are
+// detected at boot and persistence is explicitly refused instead of silently
+// storing a truncated save.
 
 static uint8_t cartRAM[32768];
+
+static constexpr uint32_t CART_RAM_CAPACITY = sizeof(cartRAM);
+static bool cartSaveSupported = false;
+static uint32_t cartSaveRequired = 0;
 
 // ================= CART RAM PERSISTENCE =================
 //
 // Pokemon (and most battery-backed games) write their save data to cartridge
 // SRAM. We keep that SRAM in cartRAM and mirror it to SPIFFS so the game's own
 // in-game SAVE survives a power cycle.
+//
+// Every write is transactional:
+//   save_<hash>.tmp -> verified -> save_<hash>.sav
+// with the previous valid save moved to save_<hash>.bak until the new file is
+// in place. A power loss at any point leaves at least one valid copy, and the
+// next boot finishes or rolls back the interrupted transaction.
 
 #define CART_SAVE_PREFIX           "/save_"
 #define CART_SAVE_SUFFIX           ".sav"
-#define CART_SAVE_TEMP_PATH        "/save.tmp"
+#define CART_SAVE_TEMP_SUFFIX      ".tmp"
+#define CART_SAVE_BACKUP_SUFFIX    ".bak"
+#define CART_SAVE_LEGACY_TEMP_PATH "/save.tmp"
+#define CART_SAVE_PATH_MAX         48
 #define CART_SAVE_MAGIC            0x56534247UL  // 'GBSV' little-endian
 #define CART_SAVE_VERSION          1
 #define CART_SAVE_DEBOUNCE_MS      1500
@@ -150,7 +172,8 @@ enum CartSaveState : uint8_t {
 
 static CartSaveState cartSaveState = CART_SAVE_IDLE;
 static File cartSaveFile;
-static char cartSavePathBuf[32];
+static char cartSavePathBuf[CART_SAVE_PATH_MAX];
+static char cartSaveTempPathBuf[CART_SAVE_PATH_MAX];
 static uint32_t cartSaveSeq = 0;
 static uint32_t cartSaveOffset = 0;
 static uint32_t cartSaveTotal = 0;
@@ -163,9 +186,32 @@ static struct gb_s gb;
 
 // ================= WI-FI CONTROLLER =================
 
+#ifndef WIFI_AP_SSID
 #define WIFI_AP_SSID        "ESP32-DMG"
-#define WIFI_AP_PASSWORD    "dmgpokemon"
-#define WIFI_AP_OPEN        1
+#endif
+
+// WPA2 is the default. Set WIFI_AP_OPEN to 1 only when you deliberately want
+// an unsecured access point (for example on an isolated bench).
+#ifndef WIFI_AP_OPEN
+#define WIFI_AP_OPEN        0
+#endif
+
+// Optional compile-time credential override. No universal password is stored
+// in this repository. When undefined, a per-device password is generated on
+// first boot and persisted in NVS.
+//   -DESP32_DMG_AP_PASSWORD='"your-own-password"'
+#ifndef ESP32_DMG_AP_PASSWORD
+#define ESP32_DMG_AP_PASSWORD_IS_SET 0
+#else
+#define ESP32_DMG_AP_PASSWORD_IS_SET 1
+#endif
+
+#define WIFI_AP_NVS_NAMESPACE     "esp32dmg"
+#define WIFI_AP_NVS_PASSWORD_KEY  "ap_pass"
+#define WIFI_AP_PASSWORD_MIN_LEN  8
+#define WIFI_AP_PASSWORD_MAX_LEN  32
+#define WIFI_AP_PASSWORD_LEN      12
+
 #define HTTP_SERVER_PORT    80
 #define WEBSOCKET_PORT      81
 #define WS_DEBUG_INPUT      0
@@ -199,7 +245,11 @@ static uint32_t wsLastPongMs = 0;
 static uint32_t wsLastRejectLogMs = 0;
 
 static bool networkReady = false;
+static bool spiffsReady = false;
 static uint8_t inputMask = 0;
+
+static char apPassword[WIFI_AP_PASSWORD_MAX_LEN + 1];
+static char apIpText[16] = "192.168.4.1";
 
 static void clearInputMask(const char *reason) {
   inputMask = 0;
@@ -262,7 +312,7 @@ static bool wsExtractHeader(const char *request, const char *name,
       lineEnd = line + strlen(line);
     }
 
-    if ((size_t)(lineEnd - line) >= nameLen &&
+    if ((size_t)(lineEnd - line) > nameLen &&
         line[nameLen] == ':' &&
         strncasecmp(line, name, nameLen) == 0) {
 
@@ -291,6 +341,79 @@ static bool wsExtractHeader(const char *request, const char *name,
   return false;
 }
 
+static bool wsValueContains(const char *value, const char *token) {
+  const size_t tokenLen = strlen(token);
+
+  if (tokenLen == 0) {
+    return true;
+  }
+
+  for (const char *p = value; *p; p++) {
+    if (strncasecmp(p, token, tokenLen) == 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Browsers send Origin on WebSocket upgrades. Native/CLI clients may omit it.
+// When present, only allow the controller page origin served by this AP.
+static bool wsOriginAllowed(const char *origin) {
+  if (origin == nullptr || origin[0] == '\0') {
+    return true;
+  }
+
+  const char *authority = nullptr;
+
+  if (strncasecmp(origin, "http://", 7) == 0) {
+    authority = origin + 7;
+  } else if (strncasecmp(origin, "https://", 8) == 0) {
+    authority = origin + 8;
+  } else {
+    return false;
+  }
+
+  const char *slash = strchr(authority, '/');
+  size_t hostLen = slash ? (size_t)(slash - authority) : strlen(authority);
+  const char *colon = (const char *)memchr(authority, ':', hostLen);
+
+  if (colon != nullptr) {
+    hostLen = (size_t)(colon - authority);
+  }
+
+  if (hostLen == 0 || hostLen >= sizeof(apIpText)) {
+    return false;
+  }
+
+  char host[sizeof(apIpText)];
+  memcpy(host, authority, hostLen);
+  host[hostLen] = '\0';
+
+  return strcasecmp(host, apIpText) == 0;
+}
+
+static void wsDisconnect(const char *reason, bool sendClose);
+
+static void wsRejectHandshake(const char *status, const char *reason) {
+  if (wsClient.connected()) {
+    const char *body = "WebSocket upgrade rejected\n";
+    wsClient.printf(
+      "HTTP/1.1 %s\r\n"
+      "Connection: close\r\n"
+      "Content-Type: text/plain\r\n"
+      "Content-Length: %u\r\n"
+      "\r\n"
+      "%s",
+      status,
+      (unsigned)strlen(body),
+      body
+    );
+  }
+
+  wsDisconnect(reason, false);
+}
+
 static void wsDisconnect(const char *reason, bool sendClose) {
   if (sendClose && wsState == WS_CONNECTED) {
     const uint8_t normalClose[2] = {0x03, 0xE8};
@@ -310,9 +433,41 @@ static void wsDisconnect(const char *reason, bool sendClose) {
 
 static void wsCompleteHandshake() {
   char key[64];
+  char value[96];
 
-  if (!wsExtractHeader(wsHandshakeBuf, "Sec-WebSocket-Key", key, sizeof(key))) {
-    wsDisconnect("missing websocket key", false);
+  if (strncmp(wsHandshakeBuf, "GET ", 4) != 0) {
+    wsRejectHandshake("405 Method Not Allowed", "websocket upgrade is not GET");
+    return;
+  }
+
+  if (!wsExtractHeader(wsHandshakeBuf, "Upgrade", value, sizeof(value)) ||
+      !wsValueContains(value, "websocket")) {
+    wsRejectHandshake("400 Bad Request", "missing websocket upgrade header");
+    return;
+  }
+
+  if (!wsExtractHeader(wsHandshakeBuf, "Connection", value, sizeof(value)) ||
+      !wsValueContains(value, "upgrade")) {
+    wsRejectHandshake("400 Bad Request", "missing connection upgrade header");
+    return;
+  }
+
+  if (!wsExtractHeader(wsHandshakeBuf, "Sec-WebSocket-Version", value,
+                       sizeof(value)) ||
+      strcmp(value, "13") != 0) {
+    wsRejectHandshake("426 Upgrade Required", "unsupported websocket version");
+    return;
+  }
+
+  if (!wsExtractHeader(wsHandshakeBuf, "Sec-WebSocket-Key", key, sizeof(key)) ||
+      strlen(key) < 16 || strlen(key) > 48) {
+    wsRejectHandshake("400 Bad Request", "missing or invalid websocket key");
+    return;
+  }
+
+  if (wsExtractHeader(wsHandshakeBuf, "Origin", value, sizeof(value)) &&
+      !wsOriginAllowed(value)) {
+    wsRejectHandshake("403 Forbidden", "websocket origin rejected");
     return;
   }
 
@@ -395,11 +550,37 @@ static bool wsParseOneFrame() {
 
   const uint8_t b0 = wsFrameBuf[0];
   const uint8_t b1 = wsFrameBuf[1];
+
+  if ((b0 & 0x70) != 0) {
+    wsDisconnect("reserved websocket bits set", true);
+    return false;
+  }
+
   const bool fin = (b0 & 0x80) != 0;
   const uint8_t opcode = b0 & 0x0F;
+  const bool isControl = (opcode & 0x08) != 0;
   const bool masked = (b1 & 0x80) != 0;
   uint32_t len = b1 & 0x7F;
   size_t pos = 2;
+
+  if (opcode == 0x00) {
+    wsDisconnect("fragmented websocket frames unsupported", true);
+    return false;
+  }
+
+  if (isControl) {
+    if (opcode != 0x08 && opcode != 0x09 && opcode != 0x0A) {
+      wsDisconnect("unsupported websocket control opcode", true);
+      return false;
+    }
+    if (!fin) {
+      wsDisconnect("fragmented websocket control frame", true);
+      return false;
+    }
+  } else if (opcode != 0x01 && opcode != 0x02) {
+    wsDisconnect("unsupported websocket data opcode", true);
+    return false;
+  }
 
   if (len == 126) {
     if (wsFrameLen < 4) {
@@ -409,6 +590,11 @@ static bool wsParseOneFrame() {
     pos = 4;
   } else if (len == 127) {
     wsDisconnect("64-bit websocket frame rejected", true);
+    return false;
+  }
+
+  if (isControl && len > 125) {
+    wsDisconnect("oversized websocket control frame", true);
     return false;
   }
 
@@ -505,6 +691,8 @@ static void serviceWebSocket() {
     if (wsHandshakeLen >= 4 &&
         memcmp(wsHandshakeBuf + wsHandshakeLen - 4, "\r\n\r\n", 4) == 0) {
       wsCompleteHandshake();
+    } else if (wsHandshakeLen >= sizeof(wsHandshakeBuf) - 1) {
+      wsDisconnect("websocket handshake too large", false);
     } else if (!wsClient.connected() ||
                millis() - wsHandshakeStartMs > 3000) {
       wsDisconnect("websocket handshake timeout", false);
@@ -602,6 +790,76 @@ static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   }
 }
 
+static bool generateApPassword(char *out, size_t outSize) {
+  static const char alphabet[] =
+    "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+  if (outSize < WIFI_AP_PASSWORD_LEN + 1) {
+    return false;
+  }
+
+  for (size_t i = 0; i < WIFI_AP_PASSWORD_LEN; i++) {
+    out[i] = alphabet[esp_random() % (sizeof(alphabet) - 1)];
+  }
+
+  out[WIFI_AP_PASSWORD_LEN] = '\0';
+  return true;
+}
+
+static bool loadOrCreateApPassword() {
+  apPassword[0] = '\0';
+
+#if ESP32_DMG_AP_PASSWORD_IS_SET
+  const char *configured = ESP32_DMG_AP_PASSWORD;
+  const size_t len = strlen(configured);
+
+  if (len < WIFI_AP_PASSWORD_MIN_LEN || len > WIFI_AP_PASSWORD_MAX_LEN) {
+    Serial.println("[WiFi] ERROR: ESP32_DMG_AP_PASSWORD must be 8-32 chars; AP disabled");
+    return false;
+  }
+
+  memcpy(apPassword, configured, len + 1);
+  Serial.println("[WiFi] using compile-time AP password");
+  return true;
+#else
+  Preferences prefs;
+
+  if (!prefs.begin(WIFI_AP_NVS_NAMESPACE, false)) {
+    Serial.println("[WiFi] ERROR: NVS unavailable; cannot load AP password");
+    return false;
+  }
+
+  const size_t storedLen = prefs.getString(
+    WIFI_AP_NVS_PASSWORD_KEY, apPassword, sizeof(apPassword)
+  );
+
+  if (storedLen >= WIFI_AP_PASSWORD_MIN_LEN &&
+      storedLen <= WIFI_AP_PASSWORD_MAX_LEN) {
+    prefs.end();
+    Serial.println("[WiFi] using stored per-device AP password");
+    return true;
+  }
+
+  if (!generateApPassword(apPassword, sizeof(apPassword))) {
+    prefs.end();
+    Serial.println("[WiFi] ERROR: password generation failed; AP disabled");
+    return false;
+  }
+
+  if (prefs.putString(WIFI_AP_NVS_PASSWORD_KEY, apPassword) !=
+      WIFI_AP_PASSWORD_LEN) {
+    prefs.end();
+    apPassword[0] = '\0';
+    Serial.println("[WiFi] ERROR: could not persist AP password; AP disabled");
+    return false;
+  }
+
+  prefs.end();
+  Serial.println("[WiFi] generated a new per-device AP password (stored in NVS)");
+  return true;
+#endif
+}
+
 static void setupNetwork() {
   const size_t freeBeforeWifi = ESP.getFreeHeap();
   const size_t internalBeforeWifi =
@@ -637,18 +895,31 @@ static void setupNetwork() {
     Serial.println("[WiFi] softAPConfig failed; using default AP settings");
   }
 
-#if WIFI_AP_OPEN
-  const bool apStarted = WiFi.softAP(WIFI_AP_SSID, (const char *)NULL, 1, 0, 4);
-#else
-  const bool apStarted = WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASSWORD, 1, 0, 4);
-#endif
+  const bool useOpenAp = (WIFI_AP_OPEN != 0);
+
+  if (useOpenAp) {
+    Serial.println("[WiFi] WARNING: open AP explicitly enabled; this is INSECURE");
+  } else if (!loadOrCreateApPassword()) {
+    Serial.println("[WiFi] refusing to start an unprotected fallback AP");
+    return;
+  }
+
+  const bool apStarted = useOpenAp
+    ? WiFi.softAP(WIFI_AP_SSID, (const char *)NULL, 1, 0, 4)
+    : WiFi.softAP(WIFI_AP_SSID, apPassword, 1, 0, 4);
 
   if (!apStarted) {
-    Serial.println("[WiFi] AP start FAILED; emulator continues without controller");
+    Serial.println("[WiFi] AP start FAILED; not falling back to open mode");
     return;
   }
 
   WiFi.setSleep(false);
+
+  const String apIp = WiFi.softAPIP().toString();
+
+  if (apIp.length() > 0 && apIp != "0.0.0.0") {
+    snprintf(apIpText, sizeof(apIpText), "%s", apIp.c_str());
+  }
 
   httpServer.on("/", HTTP_GET, []() {
     httpServer.sendHeader("Cache-Control",
@@ -670,15 +941,16 @@ static void setupNetwork() {
   Serial.println("[WiFi] AP started");
   Serial.print("[WiFi] SSID: ");
   Serial.println(WIFI_AP_SSID);
-#if WIFI_AP_OPEN
-  Serial.println("[WiFi] Security: OPEN (no password)");
-#else
-  Serial.println("[WiFi] Security: WPA2-PSK");
-#endif
+  if (useOpenAp) {
+    Serial.println("[WiFi] Security: OPEN (INSECURE, explicitly enabled)");
+  } else {
+    Serial.println("[WiFi] Security: WPA2-PSK");
+    Serial.printf("[WiFi] AP password: %s\n", apPassword);
+  }
   Serial.print("[WiFi] IP: ");
-  Serial.println(WiFi.softAPIP());
-  Serial.println("[WiFi] Controller URL: http://192.168.4.1");
-  Serial.println("[WiFi] WebSocket URL: ws://192.168.4.1:81");
+  Serial.println(apIpText);
+  Serial.printf("[WiFi] Controller URL: http://%s\n", apIpText);
+  Serial.printf("[WiFi] WebSocket URL: ws://%s:81\n", apIpText);
   Serial.println("[HTTP] server started on port 80");
   Serial.println("[WS] server started on port 81");
   Serial.printf("[WiFi] free heap after AP start: %lu (internal %lu, "
@@ -718,8 +990,18 @@ static bool romMetaMatches(const esp_partition_t *part,
 }
 
 static bool copyRomToPartition(const esp_partition_t *part, uint32_t size) {
+  if (size == 0 || (uint64_t)ROM_DATA_OFFSET + size > part->size) {
+    Serial.println("ROM size exceeds the 'game' partition!");
+    return false;
+  }
+
   const uint32_t eraseLength =
     (ROM_DATA_OFFSET + size + 0xFFFU) & ~0xFFFU;
+
+  if (eraseLength > part->size) {
+    Serial.println("ROM erase range exceeds the 'game' partition!");
+    return false;
+  }
 
   if (esp_partition_erase_range(part, 0, eraseLength) != ESP_OK) {
     Serial.println("ROM partition erase FAILED!");
@@ -779,7 +1061,8 @@ bool initRomStorage() {
   if (esp_partition_read(part, ROM_META_OFFSET, &meta,
                          sizeof(meta)) == ESP_OK &&
       meta.magic == ROM_META_MAGIC &&
-      meta.romSize > 0 &&
+      meta.romSize >= ROM_SIGNATURE_OFFSET + ROM_SIGNATURE_LENGTH &&
+      meta.romSize <= (uint32_t)MAX_ROM_BANKS * ROM_BANK_SIZE &&
       (uint64_t)ROM_DATA_OFFSET + meta.romSize <= part->size) {
 
     uint8_t flashSignature[ROM_SIGNATURE_LENGTH];
@@ -822,7 +1105,8 @@ bool initRomStorage() {
       (unsigned long)romBankCount
     );
 
-    if (romBankCount == 0 ||
+    if (romSize < ROM_SIGNATURE_OFFSET + ROM_SIGNATURE_LENGTH ||
+        romBankCount == 0 ||
         romBankCount > MAX_ROM_BANKS ||
         (uint64_t)ROM_DATA_OFFSET + romSize > part->size) {
       Serial.println("ROM does not fit in the 'game' partition!");
@@ -909,20 +1193,46 @@ uint8_t romRead(struct gb_s *gb,
 // ================= CART RAM PERSISTENCE =================
 
 static uint32_t cartSaveSize() {
-  size_t size = 0;
-
-  if (gb_get_save_size_s(&gb, &size) != 0) {
-    return 0;
-  }
-
-  if (size > sizeof(cartRAM)) {
-    size = sizeof(cartRAM);
-  }
-
-  return (uint32_t)size;
+  return cartSaveSupported ? cartSaveRequired : 0;
 }
 
-static void cartSavePath(char *buffer, size_t bufferSize) {
+// Resolve the cartridge RAM size once, after gb_init(). Never clamp: a
+// cartridge that needs more RAM than the buffer can hold gets persistence
+// disabled with an explicit diagnostic.
+static bool initCartSaveCapacity() {
+  size_t size = 0;
+  cartSaveRequired = 0;
+  cartSaveSupported = false;
+
+  if (gb_get_save_size_s(&gb, &size) != 0) {
+    Serial.println("[SAVE] ERROR: ROM reports an invalid cartridge RAM size");
+    Serial.println("[SAVE] persistence disabled");
+    return false;
+  }
+
+  if (size == 0) {
+    cartSaveSupported = true;
+    Serial.println("[SAVE] cartridge has no battery-backed RAM");
+    return true;
+  }
+
+  cartSaveRequired = (uint32_t)size;
+
+  if (size > CART_RAM_CAPACITY) {
+    Serial.printf("[SAVE] ERROR: cartridge RAM is %u bytes; firmware capacity is %u bytes\n",
+                  (unsigned)size, (unsigned)CART_RAM_CAPACITY);
+    Serial.println("[SAVE] persistence disabled: refusing to store a partial save");
+    return false;
+  }
+
+  cartSaveSupported = true;
+  Serial.printf("[SAVE] cartridge RAM: %u bytes (supported)\n",
+                (unsigned)size);
+  return true;
+}
+
+static void cartSavePathFor(const char *suffix,
+                            char *buffer, size_t bufferSize) {
   uint32_t hash = 2166136261UL;  // FNV-1a over the ROM signature.
 
   for (size_t i = 0; i < ROM_SIGNATURE_LENGTH; i++) {
@@ -930,23 +1240,211 @@ static void cartSavePath(char *buffer, size_t bufferSize) {
     hash *= 16777619UL;
   }
 
-  snprintf(buffer, bufferSize, CART_SAVE_PREFIX "%08lX" CART_SAVE_SUFFIX,
-           (unsigned long)hash);
+  snprintf(buffer, bufferSize, CART_SAVE_PREFIX "%08lX%s",
+           (unsigned long)hash, suffix);
 }
 
-static bool cartSaveLoaded = false;
+static void cartSavePath(char *buffer, size_t bufferSize) {
+  cartSavePathFor(CART_SAVE_SUFFIX, buffer, bufferSize);
+}
+
+static void cartSaveTempPath(char *buffer, size_t bufferSize) {
+  cartSavePathFor(CART_SAVE_TEMP_SUFFIX, buffer, bufferSize);
+}
+
+static void cartSaveBackupPath(char *buffer, size_t bufferSize) {
+  cartSavePathFor(CART_SAVE_BACKUP_SUFFIX, buffer, bufferSize);
+}
+
+static bool cartSaveHeaderValid(const CartSaveHeader &header,
+                                uint32_t expectedSize) {
+  return header.magic == CART_SAVE_MAGIC &&
+         header.version == CART_SAVE_VERSION &&
+         header.dataSize == expectedSize &&
+         memcmp(header.romSignature, romSignature,
+                ROM_SIGNATURE_LENGTH) == 0;
+}
+
+// A file is a valid save only when the header, ROM signature and exact
+// payload length all match. Temporary and backup names are never accepted as
+// active save files by the loader.
+static bool cartSaveFileValid(const char *path, uint32_t expectedSize) {
+  if (!spiffsReady || expectedSize == 0) {
+    return false;
+  }
+
+  File file = SPIFFS.open(path, "r");
+
+  if (!file) {
+    return false;
+  }
+
+  CartSaveHeader header;
+  bool valid = false;
+
+  if (file.read((uint8_t *)&header, sizeof(header)) == sizeof(header) &&
+      cartSaveHeaderValid(header, expectedSize)) {
+    valid = file.size() == (size_t)sizeof(header) + expectedSize;
+  }
+
+  file.close();
+  return valid;
+}
+
+// Move a verified source file into the active slot while preserving the old
+// active save in the backup slot until the rename succeeds.
+static bool commitCartSaveFile(const char *source,
+                               const char *activePath,
+                               const char *backupPath,
+                               uint32_t expectedSize) {
+  const bool activeValid = cartSaveFileValid(activePath, expectedSize);
+  const bool activeExists = SPIFFS.exists(activePath);
+
+  if (activeValid) {
+    // The active save is at least as new as any leftover backup, so the old
+    // backup slot can be reused. The active file itself is moved, not erased.
+    if (SPIFFS.exists(backupPath) && !SPIFFS.remove(backupPath)) {
+      return false;
+    }
+  } else if (activeExists) {
+    // An invalid active file cannot be loaded. Keep any valid backup.
+    if (!SPIFFS.remove(activePath)) {
+      return false;
+    }
+  }
+
+  if (activeValid) {
+    if (!SPIFFS.rename(activePath, backupPath)) {
+      return false;
+    }
+  }
+
+  if (!SPIFFS.rename(source, activePath)) {
+    // Roll back immediately when possible. The backup is never deleted here.
+    if (activeValid && !SPIFFS.exists(activePath)) {
+      if (!SPIFFS.rename(backupPath, activePath)) {
+        Serial.println("[SAVE] CRITICAL: rollback failed; backup retained");
+      }
+    }
+    return false;
+  }
+
+  // A complete replacement now exists. The previous save is no longer needed.
+  if (SPIFFS.exists(backupPath)) {
+    SPIFFS.remove(backupPath);
+  }
+
+  return true;
+}
+
+static void recoverCartSave() {
+  if (!spiffsReady || !cartSaveSupported) {
+    return;
+  }
+
+  const uint32_t expectedSize = cartSaveSize();
+
+  if (expectedSize == 0) {
+    return;
+  }
+
+  char activePath[CART_SAVE_PATH_MAX];
+  char tempPath[CART_SAVE_PATH_MAX];
+  char backupPath[CART_SAVE_PATH_MAX];
+
+  cartSavePath(activePath, sizeof(activePath));
+  cartSaveTempPath(tempPath, sizeof(tempPath));
+  cartSaveBackupPath(backupPath, sizeof(backupPath));
+
+  const bool tempValid = cartSaveFileValid(tempPath, expectedSize);
+
+  // A complete temporary file means the previous commit was interrupted after
+  // the new payload was fully written. Finish that transaction first.
+  if (tempValid) {
+    Serial.println("[SAVE] found complete temporary save; finishing interrupted commit");
+
+    if (commitCartSaveFile(tempPath, activePath, backupPath, expectedSize)) {
+      Serial.println("[SAVE] interrupted save transaction recovered");
+      return;
+    }
+
+    Serial.println("[SAVE] temporary save promotion failed; preserving copies");
+  }
+
+  if (cartSaveFileValid(activePath, expectedSize)) {
+    if (!tempValid) {
+      if (SPIFFS.exists(tempPath)) {
+        SPIFFS.remove(tempPath);
+      }
+      if (SPIFFS.exists(backupPath)) {
+        SPIFFS.remove(backupPath);
+      }
+    }
+
+    Serial.println("[SAVE] active save is valid");
+    return;
+  }
+
+  if (cartSaveFileValid(backupPath, expectedSize)) {
+    Serial.println("[SAVE] active save missing/corrupt; restoring backup");
+
+    if (SPIFFS.exists(activePath) && !SPIFFS.remove(activePath)) {
+      Serial.println("[SAVE] could not remove invalid active save");
+      return;
+    }
+
+    if (SPIFFS.rename(backupPath, activePath)) {
+      Serial.println("[SAVE] backup restored");
+      if (!tempValid && SPIFFS.exists(tempPath)) {
+        SPIFFS.remove(tempPath);
+      }
+    } else {
+      Serial.println("[SAVE] backup restore FAILED; backup left intact");
+    }
+
+    return;
+  }
+
+  if (!tempValid) {
+    if (SPIFFS.exists(activePath)) {
+      SPIFFS.remove(activePath);
+    }
+    if (SPIFFS.exists(tempPath)) {
+      SPIFFS.remove(tempPath);
+    }
+    if (SPIFFS.exists(backupPath)) {
+      SPIFFS.remove(backupPath);
+    }
+    Serial.println("[SAVE] no valid save found; starting fresh");
+  } else {
+    Serial.println("[SAVE] no active save; complete temporary save retained");
+  }
+}
 
 static void loadCartRAM() {
-  cartSaveLoaded = false;
+
+  if (!spiffsReady) {
+    Serial.println("[SAVE] SPIFFS unavailable; save persistence disabled");
+    return;
+  }
+
+  if (!cartSaveSupported) {
+    Serial.printf("[SAVE] persistence disabled: needs %u bytes, capacity %u\n",
+                  (unsigned)cartSaveRequired,
+                  (unsigned)CART_RAM_CAPACITY);
+    return;
+  }
 
   const uint32_t saveSize = cartSaveSize();
 
   if (saveSize == 0) {
-    Serial.println("[SAVE] cartridge has no RAM; nothing to load");
+    Serial.println("[SAVE] cartridge has no battery-backed RAM; nothing to load");
     return;
   }
 
-  char savePath[32];
+  recoverCartSave();
+
+  char savePath[CART_SAVE_PATH_MAX];
   cartSavePath(savePath, sizeof(savePath));
 
   File file = SPIFFS.open(savePath, "r");
@@ -959,14 +1457,13 @@ static void loadCartRAM() {
 
   CartSaveHeader header;
   const size_t headerRead = file.read((uint8_t *)&header, sizeof(header));
+  const size_t expectedFileSize =
+    (size_t)sizeof(header) + (size_t)saveSize;
 
   if (headerRead != sizeof(header) ||
-      header.magic != CART_SAVE_MAGIC ||
-      header.version != CART_SAVE_VERSION ||
-      header.dataSize != saveSize ||
-      memcmp(header.romSignature, romSignature,
-             ROM_SIGNATURE_LENGTH) != 0) {
-    Serial.println("[SAVE] save file invalid or for another ROM; ignored");
+      !cartSaveHeaderValid(header, saveSize) ||
+      file.size() != expectedFileSize) {
+    Serial.println("[SAVE] save file invalid, truncated, or for another ROM; ignored");
     file.close();
     return;
   }
@@ -974,119 +1471,46 @@ static void loadCartRAM() {
   const size_t dataRead = file.read(cartRAM, saveSize);
   file.close();
 
-  cartSaveLoaded = dataRead == saveSize;
 
   Serial.printf("[SAVE] loaded %u of %u bytes\n",
                 (unsigned)dataRead,
                 (unsigned)saveSize);
 }
 
-// SPIFFS does not reclaim deleted pages until free space runs low. Removing
-// the old /game.gb can leave hundreds of KB of dead pages, making every save
-// write trigger a long garbage-collection pause. Compact once when the
-// allocated space is much larger than the files that actually exist, keeping
-// the current ROM's save in RAM and restoring it afterwards.
+// Automatic compaction used to format SPIFFS and restore only the active save
+// from RAM. A power loss during formatting or restoration could destroy every
+// user save, so v1.0.0 disables destructive maintenance entirely.
 static void compactSpiffsIfNeeded() {
-  size_t fileBytes = 0;
-  int otherSaves = 0;
-
-  char currentPath[32];
-  cartSavePath(currentPath, sizeof(currentPath));
-  const char *currentName =
-    currentPath[0] == '/' ? currentPath + 1 : currentPath;
-
-  {
-    File dir = SPIFFS.open("/");
-    File entry = dir.openNextFile();
-
-    while (entry) {
-      const char *name = entry.name();
-      const char *base = name[0] == '/' ? name + 1 : name;
-      const size_t len = strlen(base);
-
-      // Do not wipe saves that belong to other ROMs.
-      if (len > 4 &&
-          strcasecmp(base + len - 4, ".sav") == 0 &&
-          strcmp(base, currentName) != 0 &&
-          strcmp(base, "save.sav") != 0) {
-        otherSaves++;
-      }
-
-      fileBytes += entry.size();
-      entry = dir.openNextFile();
-    }
-
-    dir.close();
+  if (!spiffsReady) {
+    return;
   }
+
+  size_t fileBytes = 0;
+  File dir = SPIFFS.open("/");
+
+  if (!dir) {
+    return;
+  }
+
+  File entry = dir.openNextFile();
+
+  while (entry) {
+    fileBytes += entry.size();
+    entry.close();
+    entry = dir.openNextFile();
+  }
+
+  dir.close();
 
   const size_t used = SPIFFS.usedBytes();
 
-  if (used <= fileBytes + (128UL * 1024UL)) {
-    return;
+  if (used > fileBytes + (128UL * 1024UL)) {
+    Serial.printf(
+      "[SPIFFS] allocated %lu, live files %lu; automatic compaction disabled to protect saves\n",
+      (unsigned long)used,
+      (unsigned long)fileBytes
+    );
   }
-
-  if (otherSaves > 0) {
-    Serial.printf("[SPIFFS] compaction skipped: %d other save(s)\n",
-                  otherSaves);
-    return;
-  }
-
-  Serial.printf("[SPIFFS] compacting: used %lu, files %lu\n",
-                (unsigned long)used,
-                (unsigned long)fileBytes);
-
-  SPIFFS.end();
-
-  if (!SPIFFS.format()) {
-    Serial.println("[SPIFFS] format FAILED");
-    SPIFFS.begin(false);
-    return;
-  }
-
-  if (!SPIFFS.begin(false)) {
-    Serial.println("[SPIFFS] remount FAILED");
-    return;
-  }
-
-  Serial.printf("[SPIFFS] compacted: used %lu / %lu\n",
-                (unsigned long)SPIFFS.usedBytes(),
-                (unsigned long)SPIFFS.totalBytes());
-
-  if (!cartSaveLoaded) {
-    return;
-  }
-
-  const uint32_t saveSize = cartSaveSize();
-
-  if (saveSize == 0) {
-    return;
-  }
-
-  CartSaveHeader header;
-  memset(&header, 0, sizeof(header));
-  header.magic = CART_SAVE_MAGIC;
-  header.version = CART_SAVE_VERSION;
-  memcpy(header.romSignature, romSignature, ROM_SIGNATURE_LENGTH);
-  header.dataSize = saveSize;
-
-  char savePath[32];
-  cartSavePath(savePath, sizeof(savePath));
-
-  File file = SPIFFS.open(savePath, "w");
-
-  if (!file) {
-    Serial.println("[SPIFFS] save restore FAILED (open)");
-    return;
-  }
-
-  const size_t headerWritten =
-    file.write((const uint8_t *)&header, sizeof(header));
-  const size_t dataWritten = file.write(cartRAM, saveSize);
-  file.close();
-
-  Serial.printf("[SPIFFS] save restored: %u + %u bytes\n",
-                (unsigned)headerWritten,
-                (unsigned)dataWritten);
 }
 
 static void abortCartSave(const char *reason) {
@@ -1094,7 +1518,9 @@ static void abortCartSave(const char *reason) {
     cartSaveFile.close();
   }
 
-  SPIFFS.remove(CART_SAVE_TEMP_PATH);
+  if (spiffsReady && cartSaveTempPathBuf[0] != '\0') {
+    SPIFFS.remove(cartSaveTempPathBuf);
+  }
 
   cartSaveState = CART_SAVE_BACKOFF;
   cartRetryAfterMs = millis() + CART_SAVE_RETRY_MS;
@@ -1107,7 +1533,7 @@ static void abortCartSave(const char *reason) {
 static bool beginCartSave() {
   const uint32_t saveSize = cartSaveSize();
 
-  if (saveSize == 0) {
+  if (saveSize == 0 || !spiffsReady) {
     cartDirty = false;
     return false;
   }
@@ -1120,8 +1546,9 @@ static bool beginCartSave() {
   header.dataSize = saveSize;
 
   cartSavePath(cartSavePathBuf, sizeof(cartSavePathBuf));
+  cartSaveTempPath(cartSaveTempPathBuf, sizeof(cartSaveTempPathBuf));
 
-  cartSaveFile = SPIFFS.open(CART_SAVE_TEMP_PATH, "w");
+  cartSaveFile = SPIFFS.open(cartSaveTempPathBuf, "w");
 
   if (!cartSaveFile) {
     abortCartSave("open");
@@ -1184,11 +1611,18 @@ static void serviceSave() {
       return;
     }
 
-    case CART_SAVE_COMMIT:
-      SPIFFS.remove(cartSavePathBuf);
+    case CART_SAVE_COMMIT: {
+      char backupPath[CART_SAVE_PATH_MAX];
+      cartSaveBackupPath(backupPath, sizeof(backupPath));
 
-      if (!SPIFFS.rename(CART_SAVE_TEMP_PATH, cartSavePathBuf)) {
-        abortCartSave("rename");
+      if (!cartSaveFileValid(cartSaveTempPathBuf, cartSaveTotal)) {
+        abortCartSave("temp verification");
+        return;
+      }
+
+      if (!commitCartSaveFile(cartSaveTempPathBuf, cartSavePathBuf,
+                              backupPath, cartSaveTotal)) {
+        abortCartSave("commit");
         return;
       }
 
@@ -1205,6 +1639,7 @@ static void serviceSave() {
                     cartSavePathBuf,
                     (unsigned long)(cartLastFlushMs - cartSaveStartMs));
       return;
+    }
 
     case CART_SAVE_BACKOFF:
       if ((int32_t)(millis() - cartRetryAfterMs) >= 0) {
@@ -1334,13 +1769,23 @@ void reportStats() {
     cartSaveState == CART_SAVE_COMMIT  ? "commit"  :
     cartSaveState == CART_SAVE_BACKOFF ? "retry"   : "idle";
 
-  Serial.printf(
-    "  SAVE: %u bytes | dirty %s | %s | last flush %lus ago\n",
-    (unsigned)cartSaveSize(),
-    cartDirty ? "yes" : "no",
-    saveStateName,
-    (unsigned long)((millis() - cartLastFlushMs) / 1000UL)
-  );
+  if (!cartSaveSupported && cartSaveRequired > 0) {
+    Serial.printf(
+      "  SAVE: disabled (cartridge needs %u bytes, capacity %u)\n",
+      (unsigned)cartSaveRequired,
+      (unsigned)CART_RAM_CAPACITY
+    );
+  } else if (!spiffsReady) {
+    Serial.println("  SAVE: disabled (SPIFFS unavailable)");
+  } else {
+    Serial.printf(
+      "  SAVE: %u bytes | dirty %s | %s | last flush %lus ago\n",
+      (unsigned)cartSaveSize(),
+      cartDirty ? "yes" : "no",
+      saveStateName,
+      (unsigned long)((millis() - cartLastFlushMs) / 1000UL)
+    );
+  }
 
   Serial.printf(
     "  NET: AP %s | stations %u | WS %s | input 0x%02X\n",
@@ -1359,6 +1804,32 @@ void reportStats() {
 
 // ================= SETUP =================
 
+static bool spiffsPartitionIsBlank() {
+  const esp_partition_t *part = esp_partition_find_first(
+    ESP_PARTITION_TYPE_DATA,
+    ESP_PARTITION_SUBTYPE_ANY,
+    "spiffs"
+  );
+
+  if (part == nullptr) {
+    return false;
+  }
+
+  uint8_t probe[32];
+
+  if (esp_partition_read(part, 0, probe, sizeof(probe)) != ESP_OK) {
+    return false;
+  }
+
+  for (size_t i = 0; i < sizeof(probe); i++) {
+    if (probe[i] != 0xFF) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 void setup() {
 
   Serial.begin(115200);
@@ -1366,7 +1837,7 @@ void setup() {
 
   Serial.println();
   Serial.println("==============================");
-  Serial.println("ESP32-DMG ROM MMAP V4");
+  Serial.printf("ESP32-DMG v%s\n", ESP32_DMG_VERSION);
   Serial.println("==============================");
 
   // TFT initialization
@@ -1378,20 +1849,33 @@ void setup() {
 
   Serial.println("TFT initialized.");
 
-  // Mount SPIFFS; format only if it has never been initialized (first boot
-  // after a full-chip flash). Existing saves are preserved on normal boots.
+  // Format only a genuinely blank SPIFFS partition (fresh install). Never
+  // format a partition that has data on it: doing so would destroy user saves.
+  spiffsReady = false;
+
   if (!SPIFFS.begin(false)) {
-    Serial.println("SPIFFS mount failed; formatting partition...");
-    if (!SPIFFS.begin(true)) {
-      Serial.println("SPIFFS format FAILED!");
-      return;
+    if (spiffsPartitionIsBlank()) {
+      Serial.println("SPIFFS is blank; formatting...");
+
+      if (SPIFFS.begin(true)) {
+        spiffsReady = true;
+      } else {
+        Serial.println("SPIFFS format FAILED!");
+      }
+    } else {
+      Serial.println("SPIFFS mount failed; refusing to format a non-blank partition");
+      Serial.println("Save persistence disabled to protect existing data");
     }
+  } else {
+    spiffsReady = true;
   }
 
-  Serial.println("SPIFFS mounted.");
-  Serial.printf("SPIFFS: %lu used / %lu total bytes\n",
-                (unsigned long)SPIFFS.usedBytes(),
-                (unsigned long)SPIFFS.totalBytes());
+  if (spiffsReady) {
+    Serial.println("SPIFFS mounted.");
+    Serial.printf("SPIFFS: %lu used / %lu total bytes\n",
+                  (unsigned long)SPIFFS.usedBytes(),
+                  (unsigned long)SPIFFS.totalBytes());
+  }
 
   if (!initRomStorage()) {
     Serial.println("ROM storage initialization FAILED!");
@@ -1400,15 +1884,22 @@ void setup() {
 
   // The ROM is now memory-mapped from the raw 'game' partition. Reclaim the
   // ~1 MB SPIFFS copy so save writes are fast and do not trigger SPIFFS GC.
-  if (SPIFFS.remove("/game.gb")) {
-    Serial.println("[SAVE] removed /game.gb from SPIFFS to free space");
-  }
+  if (spiffsReady) {
+    if (SPIFFS.remove("/game.gb")) {
+      Serial.println("[SAVE] removed /game.gb from SPIFFS to free space");
+    }
 
-  if (SPIFFS.remove("/save.sav")) {
-    Serial.println("[SAVE] removed legacy /save.sav");
-  }
+    // Old firmware versions used these global names. They are not valid
+    // per-ROM saves in v1.0.0, but leave them untouched rather than deleting
+    // possible user data during boot maintenance.
+    if (SPIFFS.exists("/save.sav")) {
+      Serial.println("[SAVE] legacy /save.sav present; leaving it untouched");
+    }
 
-  SPIFFS.remove(CART_SAVE_TEMP_PATH);
+    if (SPIFFS.exists(CART_SAVE_LEGACY_TEMP_PATH)) {
+      Serial.println("[SAVE] legacy /save.tmp present; leaving it untouched");
+    }
+  }
 
   // Initialize Peanut-GB
   Serial.println("Initializing Peanut-GB...");
@@ -1433,6 +1924,7 @@ void setup() {
   gb_get_rom_name(&gb, romTitle);
   Serial.printf("ROM title: %s\n", romTitle);
 
+  initCartSaveCapacity();
   loadCartRAM();
   compactSpiffsIfNeeded();
   cartLastFlushMs = millis();

@@ -1,9 +1,12 @@
 # Build output
 build/
 ESP32_DMG/build/
+release/
 *.bin
 *.elf
 *.map
+build.log
+*.log
 
 # ROMs and saves (never commit these)
 *.gb
@@ -11,6 +14,7 @@ ESP32_DMG/build/
 *.gba
 *.sav
 *.tmp
+*.bak
 *.state
 *.ss0
 *.ss1

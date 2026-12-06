@@ -19,16 +19,24 @@ The full MIT license text is included at the top of `peanut_gb.h`.
 
 ## Adafruit libraries (dependencies, not vendored)
 
-- Adafruit GFX Library — BSD license
-- Adafruit ST7735 and ST7789 Library — BSD license
+Tested and pinned versions:
+
+- Adafruit GFX Library 1.13.0 — BSD license
+- Adafruit ST7735 and ST7789 Library 1.12.0 — BSD license
+- Adafruit BusIO 1.17.4 — BSD license (display library dependency)
 
 Install these from the Arduino Library Manager when building from source.
 
 ## ESP32 Arduino core (dependency, not vendored)
 
-- Espressif Arduino-ESP32 core — LGPL-2.1
-- The `base64` and `SHA1Builder` helpers used by the Wi-Fi controller are
-  provided by the ESP32 Arduino core.
+- Espressif Arduino-ESP32 core 3.3.12 — LGPL-2.1
+- The `base64` and `SHA1Builder` helpers used by the Wi-Fi controller and the
+  `Preferences` NVS helper are provided by the ESP32 Arduino core.
+
+## esptool (host tool, not vendored)
+
+- esptool 5.3.1 — GPL-2.0-or-later, used only on the host for flashing and
+  release image merging. It is not part of the firmware binary.
 
 ## Nintendo / Game Boy
 
